@@ -1,0 +1,114 @@
+name: Update profile cards
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
+  push:
+    paths:
+      - '.github/workflows/update-profile-cards.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: profile-stats
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out profile repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Check that the profile token is configured
+        env:
+          PROFILE_TOKEN: ${{ secrets.SUMMARY_GITHUB_TOKEN }}
+        run: |
+          if [ -z "$PROFILE_TOKEN" ]; then
+            echo '::error::Add the SUMMARY_GITHUB_TOKEN repository secret first.'
+            exit 1
+          fi
+
+      - name: Clear the runner's old cards so stale output cannot pass validation
+        working-directory: profile-summary-card-output/github_dark
+        run: rm -f -- 0-profile-details.svg 3-stats.svg 1-repos-per-language.svg
+
+      - name: Generate profile cards
+        uses: vn7n24fzkq/github-profile-summary-cards@09ba4dde3f9b05828cb99553561db3f4ff07703f
+        env:
+          GITHUB_TOKEN: ${{ secrets.SUMMARY_GITHUB_TOKEN }}
+        with:
+          USERNAME: ${{ github.repository_owner }}
+          THEME: github_dark
+          AUTO_PUSH: false
+
+      - name: Validate charts and apply profile colors
+        shell: python
+        run: |
+          from pathlib import Path
+          import re
+          import xml.etree.ElementTree as ET
+
+          folder = Path('profile-summary-card-output/github_dark')
+          names = ('0-profile-details.svg', '3-stats.svg', '1-repos-per-language.svg')
+          colors = {
+              '#0366d6': '#a970ff',
+              '#77909c': '#c9d1d9',
+              '#2e343b': '#30363d',
+              '#8b949e': '#a970ff',
+              '#40c463': '#a970ff',
+          }
+          # Some SVG serializers convert hex colors into rgb() notation.
+          for old, new in list(colors.items()):
+              rgb = tuple(int(old[i:i+2], 16) for i in (1, 3, 5))
+              colors['rgb(%d, %d, %d)' % rgb] = new
+          pattern = re.compile('|'.join(re.escape(c) for c in colors), re.IGNORECASE)
+          pending = []
+          for name in names:
+              path = folder / name
+              source = path.read_text(encoding='utf-8')
+              svg = ET.fromstring(source)
+              if svg.tag.rsplit('}', 1)[-1] != 'svg':
+                  raise RuntimeError('The chart generator did not produce a valid SVG.')
+              labels = [t.text.strip() for t in svg.findall('.//{*}text') if t.text and t.text.strip()]
+              if name == '0-profile-details.svg':
+                  if not any(re.match(r'^[1-9][\d,.\s]*\s+Contributions?\s+on GitHub$', t, re.I) for t in labels):
+                      raise RuntimeError('No positive contribution total. Check SUMMARY_GITHUB_TOKEN before publishing.')
+              elif name == '3-stats.svg':
+                  commits = next((t for t in svg.findall('.//{*}text') if t.text == 'Total Commits:'), None)
+                  if commits is None or not any(
+                      t.get('y') == commits.get('y') and re.match(r'^[1-9]', t.text or '')
+                      for t in svg.findall('.//{*}text')
+                  ):
+                      raise RuntimeError('Missing or zero commit count. Keeping the last published cards.')
+              elif len(labels) < 2:
+                  raise RuntimeError('No languages returned. Keeping the last published cards.')
+              output = pattern.sub(lambda m: colors[m.group(0).lower()], source)
+              ET.fromstring(output)
+              pending.append((path, output))
+          for path, output in pending:
+              path.write_text(output, encoding='utf-8')
+          print('Validated all three profile charts.')
+
+      - name: Publish the three chart images
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- \
+            profile-summary-card-output/github_dark/0-profile-details.svg \
+            profile-summary-card-output/github_dark/3-stats.svg \
+            profile-summary-card-output/github_dark/1-repos-per-language.svg
+          if git diff --cached --quiet; then
+            echo 'Profile charts are already up to date.'
+            exit 0
+          fi
+          git commit -m 'Update profile statistics'
+          git push origin "HEAD:$DEFAULT_BRANCH"
