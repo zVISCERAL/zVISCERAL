@@ -40,12 +40,12 @@ def github(token, path, body=None):
 def repository_totals(token, query, today):
     """Some fine-grained tokens see private history but return an empty calendar.
 
-    Start with the verified, closed months from the owner's GitHub calendar.
+    Start with the owner's verified GitHub totals just before the UTC cutoff.
     Recompute everything since the boundary on every click, independently of
     the current SVGs. Only counts leave the runner.
     """
     base = json.loads(Path(__file__).with_name("activity-baseline.json").read_text())
-    start = base["before"] + "T00:00:00Z"
+    start = base["before"]
     stop = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     additions = collections.Counter()
     commits = 0
@@ -89,7 +89,7 @@ def repository_totals(token, query, today):
             break
     else:
         raise RuntimeError("Repository pagination limit reached.")
-    if not saw_private or not commits:
+    if not saw_private:
         stop_for_token("The profile token cannot read the expected private commit history")
 
     # PR and issue data may require separate permissions. Retain the verified
@@ -120,7 +120,7 @@ def repository_totals(token, query, today):
         key = f"{year:04d}-{month + 1:02d}"
         window[key] = months[key]
     return (base["contributions"] + sum(additions.values()), base["commits"] + commits,
-            window, counts["pullRequests"], counts["issues"])
+            window, counts["pullRequests"], counts["issues"], base["languageNames"])
 
 
 def collect(token, minimum=0):
@@ -166,8 +166,9 @@ def collect(token, minimum=0):
 
     prs, issues = profile["pullRequests"]["totalCount"], profile["issues"]["totalCount"]
     fallback = not commits or not calendar["totalContributions"] or contributions < minimum
+    expected_languages = []
     if fallback:
-        contributions, commits, months, prs, issues = repository_totals(token, query, today)
+        contributions, commits, months, prs, issues, expected_languages = repository_totals(token, query, today)
 
     # Read language counts separately, with no repository identifiers in the output.
     langs, colors = collections.Counter(), {}
@@ -195,7 +196,8 @@ def collect(token, minimum=0):
         after = page["pageInfo"]["endCursor"]
 
     # Only the visible top five percentages are needed, not private repository counts.
-    top = langs.most_common(5) if private else []
+    # A token scoped to a subset of repositories can miss entire languages.
+    top = langs.most_common(5) if private and all(name in langs for name in expected_languages) else []
     scale = sum(count for _, count in top)
     return {
         "contributions": contributions,
@@ -367,7 +369,8 @@ def main():
     if data["fallback"]:
         report(f'Reconstructed {data["contributions"]:,} contributions and {data["stats"][1]:,} commits from repository activity.')
     # Never overwrite good totals when a token loses visibility.
-    if not data["stats"][1] or data["contributions"] < previous:
+    previous_commits = int(ET.fromstring(sources[1]).findall(".//{*}text[@x='130']")[1].text.replace(",", ""))
+    if data["stats"][1] < previous_commits or data["contributions"] < previous:
         stop_for_token("GitHub returned incomplete activity. Check private contribution access")
     results = render(data, sources)
     for path, content in zip(files, results):
@@ -375,12 +378,12 @@ def main():
             path.write_text(content, encoding="utf-8")
     report(f'### {data["contributions"]:,} contributions and {data["stats"][1]:,} commits')
     if data["fallback"]:
-        report("The contribution API returned incomplete data. Totals use verified history through November "
-               "2026 plus authored default-branch commits in accessible owned non-forks, new repositories, "
+        report("The contribution API returned incomplete data. Totals use the verified December 21, 2026 "
+               "snapshot plus authored default-branch commits in accessible owned non-forks, new repositories, "
                "visible PRs and issues since then. Reviews, changes in repository access and contributions "
                "to other owners' repositories may differ from GitHub's calendar.")
     if not data["languages"]:
-        report("Private repository details were unavailable. The language chart, PR count and issue count were preserved.")
+        report("The token sees limited repository metadata. The last verified language chart was preserved.")
     report("[View profile](https://github.com/zVISCERAL)")
 
 
