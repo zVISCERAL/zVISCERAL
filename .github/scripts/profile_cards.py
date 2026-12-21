@@ -51,9 +51,11 @@ def repository_totals(token, query, today):
     commits = 0
     saw_private = False
     seen = set()
+    profile_repo = github(token, f"/repos/{OWNER}/{OWNER}")
     for page in range(1, 101):
         repos = github(token, "/user/repos?affiliation=owner&per_page=100&page=" + str(page))
-        for repo in repos:
+        # Fine-grained listings may omit the public profile repository.
+        for repo in ([profile_repo] if page == 1 else []) + repos:
             if repo["fork"] or repo["id"] in seen or repo["owner"]["login"].casefold() != OWNER.casefold():
                 continue
             seen.add(repo["id"])
@@ -121,7 +123,7 @@ def repository_totals(token, query, today):
             window, counts["pullRequests"], counts["issues"])
 
 
-def collect(token):
+def collect(token, minimum=0):
     def query(fields, variables="", values=None):
         response = github(token, "/graphql", {
             "query": "query" + variables + " { viewer { login " + fields + " } }",
@@ -163,7 +165,7 @@ def collect(token):
     commits = sum(totals[f"y{y}"]["totalCommitContributions"] for y in years)
 
     prs, issues = profile["pullRequests"]["totalCount"], profile["issues"]["totalCount"]
-    fallback = not commits or not contributions
+    fallback = not commits or not calendar["totalContributions"] or contributions < minimum
     if fallback:
         contributions, commits, months, prs, issues = repository_totals(token, query, today)
 
@@ -313,7 +315,7 @@ def render(data, sources):
     # A contribution-only credential can lack private repository access.
     # In that case preserve the last private-inclusive PR, issue and language data.
     for i, (label, number) in enumerate(zip(numbers, data["stats"], strict=True)):
-        if data["fallback"] and i in (2, 3):
+        if data["fallback"] and i in (2, 3, 4):
             number = max(number, int(label.text.replace(",", "")))
         if data["languages"] or i not in (2, 3) or data["fallback"]:
             label.text = f"{number:,}"
@@ -353,16 +355,18 @@ def main():
     if not token:
         stop_for_token("The profile token is missing")
     try:
-        data = collect(token)
+        files = [OUTPUT / name for name in CARDS]
+        sources = [path.read_text(encoding="utf-8") for path in files]
+        old = ET.fromstring(sources[0]).findall(".//{*}text")[1].text
+        previous = int(old.split()[0].replace(",", ""))
+        data = collect(token, previous)
     except urllib.error.HTTPError as error:
         if error.code == 401:
             stop_for_token("GitHub rejected SUMMARY_GITHUB_TOKEN")
         raise
-    files = [OUTPUT / name for name in CARDS]
-    sources = [path.read_text(encoding="utf-8") for path in files]
-    # Protect the existing totals against a public-only or partial API response.
-    old = ET.fromstring(sources[0]).findall(".//{*}text")[1].text
-    previous = int(old.split()[0].replace(",", ""))
+    if data["fallback"]:
+        report(f'Reconstructed {data["contributions"]:,} contributions and {data["stats"][1]:,} commits from repository activity.')
+    # Never overwrite good totals when a token loses visibility.
     if not data["stats"][1] or data["contributions"] < previous:
         stop_for_token("GitHub returned incomplete activity. Check private contribution access")
     results = render(data, sources)
@@ -371,7 +375,7 @@ def main():
             path.write_text(content, encoding="utf-8")
     report(f'### {data["contributions"]:,} contributions and {data["stats"][1]:,} commits')
     if data["fallback"]:
-        report("The contribution API returned an empty calendar. Totals use verified history through November "
+        report("The contribution API returned incomplete data. Totals use verified history through November "
                "2026 plus authored default-branch commits in accessible owned non-forks, new repositories, "
                "visible PRs and issues since then. Reviews, changes in repository access and contributions "
                "to other owners' repositories may differ from GitHub's calendar.")
