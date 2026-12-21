@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import urllib.error
 import urllib.request
+import urllib.parse
+import time
 import xml.etree.ElementTree as ET
 
 OWNER = "zVISCERAL"
@@ -25,8 +27,98 @@ def github(token, path, body=None):
                  "X-GitHub-Api-Version": "2026-03-10", "Accept": "application/vnd.github+json",
                  "User-Agent": "zVISCERAL-profile-cards"},
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code not in (502, 503, 504) or attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+
+
+def repository_totals(token, query, today):
+    """Some fine-grained tokens see private history but return an empty calendar.
+
+    Start with the verified, closed months from the owner's GitHub calendar.
+    Recompute everything since the boundary on every click, independently of
+    the current SVGs. Only counts leave the runner.
+    """
+    base = json.loads(Path(__file__).with_name("activity-baseline.json").read_text())
+    start = base["before"] + "T00:00:00Z"
+    stop = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    additions = collections.Counter()
+    commits = 0
+    saw_private = False
+    seen = set()
+    for page in range(1, 101):
+        repos = github(token, "/user/repos?affiliation=owner&per_page=100&page=" + str(page))
+        for repo in repos:
+            if repo["fork"] or repo["id"] in seen or repo["owner"]["login"].casefold() != OWNER.casefold():
+                continue
+            seen.add(repo["id"])
+            saw_private |= repo["private"]
+            if start <= repo["created_at"] <= stop:
+                additions[repo["created_at"][:7]] += 1
+            if (repo["pushed_at"] or "") < start:
+                continue
+            # The commits endpoint defaults to the default branch. The owner
+            # filter excludes GitHub Actions' own profile update commits.
+            path = f"/repos/{OWNER}/" + urllib.parse.quote(repo["name"], safe="") + "/commits?"
+            for batch in range(1, 1001):
+                params = urllib.parse.urlencode(dict(author=OWNER, since=start, until=stop,
+                                                     per_page=100, page=batch))
+                try:
+                    items = github(token, path + params)
+                except urllib.error.HTTPError as error:
+                    if error.code == 409 and repo["size"] == 0:
+                        break
+                    raise RuntimeError(f"Unable to read complete commit history (HTTP {error.code}).") from None
+                for item in items:
+                    date = item["commit"]["author"]["date"]
+                    if start <= date <= stop:
+                        additions[date[:7]] += 1
+                        commits += 1
+                if len(items) < 100:
+                    break
+            else:
+                raise RuntimeError("Commit pagination limit reached.")
+        if len(repos) < 100:
+            break
+    else:
+        raise RuntimeError("Repository pagination limit reached.")
+    if not saw_private or not commits:
+        stop_for_token("The profile token cannot read the expected private commit history")
+
+    # PR and issue data may require separate permissions. Retain the verified
+    # historical totals even if the token only sees recent public activity.
+    counts = {}
+    for kind in ("pullRequests", "issues"):
+        counts[kind] = base[kind]
+        cursor = None
+        while True:
+            result = query(kind + """(first:100, after:$cursor, orderBy:{field:CREATED_AT,direction:DESC}){
+                nodes { createdAt } pageInfo { endCursor hasNextPage }
+            }""", "($cursor:String)", {"cursor": cursor})[kind]
+            for node in result["nodes"]:
+                date = node["createdAt"]
+                if start <= date <= stop:
+                    additions[date[:7]] += 1
+                    counts[kind] += 1
+            if not result["pageInfo"]["hasNextPage"] or any(n["createdAt"] < start for n in result["nodes"]):
+                break
+            cursor = result["pageInfo"]["endCursor"]
+
+    months = collections.Counter(base["months"])
+    months.update(additions)
+    end_index = today.year * 12 + today.month - 1
+    window = {}
+    for index in range(end_index - 12, end_index + 1):
+        year, month = divmod(index, 12)
+        key = f"{year:04d}-{month + 1:02d}"
+        window[key] = months[key]
+    return (base["contributions"] + sum(additions.values()), base["commits"] + commits,
+            window, counts["pullRequests"], counts["issues"])
 
 
 def collect(token):
@@ -70,7 +162,12 @@ def collect(token):
     contributions = sum(totals[f"y{y}"]["contributionCalendar"]["totalContributions"] for y in years)
     commits = sum(totals[f"y{y}"]["totalCommitContributions"] for y in years)
 
-    # GitHub supplies language information directly. No project names or file contents needed.
+    prs, issues = profile["pullRequests"]["totalCount"], profile["issues"]["totalCount"]
+    fallback = not commits or not contributions
+    if fallback:
+        contributions, commits, months, prs, issues = repository_totals(token, query, today)
+
+    # Read language counts separately, with no repository identifiers in the output.
     langs, colors = collections.Counter(), {}
     public = stars = private = 0
     after = None
@@ -103,8 +200,8 @@ def collect(token):
         "public": public,
         "years": today.year - joined.year - ((today.month, today.day) < (joined.month, joined.day)),
         "months": sorted(months.items()),
-        "stats": [stars, commits, profile["pullRequests"]["totalCount"],
-                  profile["issues"]["totalCount"], profile["repositoriesContributedTo"]["totalCount"]],
+        "stats": [stars, commits, prs, issues, profile["repositoriesContributedTo"]["totalCount"]],
+        "fallback": fallback,
         "languages": [(name, colors[name], round(count / scale, 6)) for name, count in top],
     }
 
@@ -210,11 +307,15 @@ def render(data, sources):
     repos.text = f"{data['public']} Public Repo" + ("" if data["public"] == 1 else "s")
     joined.text = f"Joined GitHub {data['years']} years ago"
     graph(right, data["months"])
+    caption = right.find("./{*}g/{*}text[@x='230']")
+    caption.text = "monthly contributions" if data["fallback"] else "contributions in the last year"
     numbers = stats.findall(".//{*}text[@x='130']")
     # A contribution-only credential can lack private repository access.
     # In that case preserve the last private-inclusive PR, issue and language data.
     for i, (label, number) in enumerate(zip(numbers, data["stats"], strict=True)):
-        if data["languages"] or i not in (2, 3):
+        if data["fallback"] and i in (2, 3):
+            number = max(number, int(label.text.replace(",", "")))
+        if data["languages"] or i not in (2, 3) or data["fallback"]:
             label.text = f"{number:,}"
     if data["languages"]:
         donut(languages, data["languages"])
@@ -237,9 +338,8 @@ def report(message):
 
 def stop_for_token(reason):
     report(f"### {reason}\n\nThe published cards have been left unchanged.")
-    report("1. [Renew your profile token](https://github.com/settings/tokens). "
-           "GitHub documents the [read:user scope for private contributions]"
-           "(https://docs.github.com/en/graphql/reference/users#contributionscollection).")
+    report("1. Check the [fine-grained profile token](https://github.com/settings/personal-access-tokens). "
+           "It needs read access to repository contents for commit history.")
     report("2. [Update SUMMARY_GITHUB_TOKEN]"
            "(https://github.com/zVISCERAL/zVISCERAL/settings/secrets/actions/SUMMARY_GITHUB_TOKEN) "
            "with the new value. Keep the token in Actions secrets.")
@@ -263,13 +363,18 @@ def main():
     # Protect the existing totals against a public-only or partial API response.
     old = ET.fromstring(sources[0]).findall(".//{*}text")[1].text
     previous = int(old.split()[0].replace(",", ""))
-    if not data["stats"][1] or (not data["languages"] and data["contributions"] < previous):
+    if not data["stats"][1] or data["contributions"] < previous:
         stop_for_token("GitHub returned incomplete activity. Check private contribution access")
     results = render(data, sources)
     for path, content in zip(files, results):
         if path.read_text(encoding="utf-8") != content:
             path.write_text(content, encoding="utf-8")
     report(f'### {data["contributions"]:,} contributions and {data["stats"][1]:,} commits')
+    if data["fallback"]:
+        report("The contribution API returned an empty calendar. Totals use verified history through November "
+               "2026 plus authored default-branch commits in accessible owned non-forks, new repositories, "
+               "visible PRs and issues since then. Reviews, changes in repository access and contributions "
+               "to other owners' repositories may differ from GitHub's calendar.")
     if not data["languages"]:
         report("Private repository details were unavailable. The language chart, PR count and issue count were preserved.")
     report("[View profile](https://github.com/zVISCERAL)")
