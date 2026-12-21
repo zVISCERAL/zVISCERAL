@@ -6,35 +6,15 @@ import math
 import os
 from pathlib import Path
 import re
-import subprocess
-import sys
-import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
 OWNER = "zVISCERAL"
-REPO = f"{OWNER}/{OWNER}"
-ACTIONS = f"/repos/{REPO}/actions"
-WORKFLOW = "update-profile-cards.yml"
 OUTPUT = Path("profile-summary-card-output/github_dark")
 CARDS = ("0-profile-details.svg", "3-stats.svg", "1-repos-per-language.svg")
 NS = "http://www.w3.org/2000/svg"
 ET.register_namespace("", NS)
-
-
-def local_sign_in():
-    # Keep the existing GitHub sign-in on this machine. Never send it to the runner.
-    gcm = Path(os.environ["ProgramFiles"]) / "Git/mingw64/bin/git-credential-manager.exe"
-    result = subprocess.run(
-        [str(gcm), "get"], text=True, capture_output=True, timeout=30,
-        input=f"protocol=https\nhost=github.com\nusername={OWNER}\n\n",
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
-    )
-    for line in result.stdout.splitlines():
-        if line.startswith("password=") and result.returncode == 0:
-            return line.partition("=")[2]
-    raise RuntimeError("Sign in to Git for Windows as zVISCERAL and try again.")
 
 
 def github(token, path, body=None):
@@ -92,7 +72,7 @@ def collect(token):
 
     # GitHub supplies language information directly. No project names or file contents needed.
     langs, colors = collections.Counter(), {}
-    public = stars = 0
+    public = stars = private = 0
     after = None
     while True:
         page = query("""
@@ -105,6 +85,8 @@ def collect(token):
             if repo["visibility"] == "PUBLIC":
                 public += 1
                 stars += repo["stargazerCount"]
+            if repo["visibility"] == "PRIVATE":
+                private += 1
             lang = repo["primaryLanguage"]
             if lang:
                 langs[lang["name"]] += 1
@@ -114,7 +96,7 @@ def collect(token):
         after = page["pageInfo"]["endCursor"]
 
     # Only the visible top five percentages are needed, not private repository counts.
-    top = langs.most_common(5)
+    top = langs.most_common(5) if private else []
     scale = sum(count for _, count in top)
     return {
         "contributions": contributions,
@@ -140,6 +122,8 @@ def validate(data):
     indices = [d.year * 12 + d.month for d in dates]
     if any(b != a + 1 for a, b in zip(indices, indices[1:])):
         raise RuntimeError("Incomplete calendar.")
+    if not langs:
+        return
     if not 1 <= len(langs) <= 5 or abs(sum(x[2] for x in langs) - 1) > 0.00001:
         raise RuntimeError("Missing language data.")
     for name, color, fraction in langs:
@@ -227,76 +211,69 @@ def render(data, sources):
     joined.text = f"Joined GitHub {data['years']} years ago"
     graph(right, data["months"])
     numbers = stats.findall(".//{*}text[@x='130']")
-    for label, number in zip(numbers, data["stats"], strict=True):
-        label.text = f"{number:,}"
-    donut(languages, data["languages"])
+    # A contribution-only credential can lack private repository access.
+    # In that case preserve the last private-inclusive PR, issue and language data.
+    for i, (label, number) in enumerate(zip(numbers, data["stats"], strict=True)):
+        if data["languages"] or i not in (2, 3):
+            label.text = f"{number:,}"
+    if data["languages"]:
+        donut(languages, data["languages"])
     output = [ET.tostring(root, encoding="unicode") + "\n" for root in roots]
+    if not data["languages"]:
+        output[2] = sources[2]
     for content in output:
         if ET.fromstring(content).tag != "{" + NS + "}svg":
             raise RuntimeError("The chart is not SVG.")
     return output
 
 
-def runner():
-    payload = os.getenv("PROFILE_SUMMARY")
-    if payload:
-        data = json.loads(payload)
-    else:
-        token = os.environ.get("PROFILE_TOKEN")
-        if not token:
-            raise RuntimeError("Use the desktop updater or configure SUMMARY_GITHUB_TOKEN.")
-        try:
-            data = collect(token)
-        except urllib.error.HTTPError as error:
-            if error.code == 401:
-                raise RuntimeError("Use the desktop updater. GitHub rejected SUMMARY_GITHUB_TOKEN.") from None
-            raise
+def report(message):
+    print(message)
+    summary = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as file:
+            file.write(message + "\n\n")
+
+
+def stop_for_token(reason):
+    report(f"### {reason}\n\nThe published cards have been left unchanged.")
+    report("1. [Renew your profile token](https://github.com/settings/tokens). "
+           "GitHub documents the [read:user scope for private contributions]"
+           "(https://docs.github.com/en/graphql/reference/users#contributionscollection).")
+    report("2. [Update SUMMARY_GITHUB_TOKEN]"
+           "(https://github.com/zVISCERAL/zVISCERAL/settings/secrets/actions/SUMMARY_GITHUB_TOKEN) "
+           "with the new value. Keep the token in Actions secrets.")
+    report("3. [Run Update profile cards again]"
+           "(https://github.com/zVISCERAL/zVISCERAL/actions/workflows/update-profile-cards.yml) on main.")
+    raise SystemExit("::error::" + reason + " See the run summary for instructions.")
+
+
+def main():
+    token = os.environ.get("PROFILE_TOKEN", "").strip()
+    if not token:
+        stop_for_token("The profile token is missing")
+    try:
+        data = collect(token)
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            stop_for_token("GitHub rejected SUMMARY_GITHUB_TOKEN")
+        raise
     files = [OUTPUT / name for name in CARDS]
-    results = render(data, [path.read_text(encoding="utf-8") for path in files])
+    sources = [path.read_text(encoding="utf-8") for path in files]
+    # Protect the existing totals against a public-only or partial API response.
+    old = ET.fromstring(sources[0]).findall(".//{*}text")[1].text
+    previous = int(old.split()[0].replace(",", ""))
+    if not data["stats"][1] or (not data["languages"] and data["contributions"] < previous):
+        stop_for_token("GitHub returned incomplete activity. Check private contribution access")
+    results = render(data, sources)
     for path, content in zip(files, results):
-        path.write_text(content, encoding="utf-8")
-    print("Validated the profile, statistics and language cards.")
-
-
-def desktop(preview):
-    print("Reading your GitHub activity...", flush=True)
-    token = local_sign_in()
-    data = collect(token)
-    validate(data)
-    print(f"{data['contributions']:,} contributions   |   {data['stats'][1]:,} commits")
-    print("Sending the chart totals to GitHub Actions...", flush=True)
-    response = github(token, f"{ACTIONS}/workflows/{WORKFLOW}/dispatches", {
-        "ref": "main",
-        "inputs": {"summary": json.dumps(data, separators=(",", ":")),
-                   "preview": "true" if preview else "false"},
-    })
-    run_id = int(response["workflow_run_id"])
-    print(f"https://github.com/{REPO}/actions/runs/{run_id}", flush=True)
-    for _ in range(60):
-        time.sleep(3)
-        run = github(token, f"{ACTIONS}/runs/{run_id}")
-        if run["status"] == "completed":
-            if run["conclusion"] != "success":
-                raise RuntimeError("The refresh did not succeed. See the run above.")
-            if preview:
-                print("Verified all three cards without publishing.")
-            else:
-                print(f"Your cards are up to date.  https://github.com/{OWNER}")
-            return
-    print("The job is still running. Check the link above for the result.")
+        if path.read_text(encoding="utf-8") != content:
+            path.write_text(content, encoding="utf-8")
+    report(f'### {data["contributions"]:,} contributions and {data["stats"][1]:,} commits')
+    if not data["languages"]:
+        report("Private repository details were unavailable. The language chart, PR count and issue count were preserved.")
+    report("[View profile](https://github.com/zVISCERAL)")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--render"]:
-        runner()
-    elif sys.argv[1:] in (["--manual"], ["--preview"]):
-        try:
-            desktop("--preview" in sys.argv)
-        except (RuntimeError, urllib.error.URLError, OSError, subprocess.SubprocessError) as error:
-            print("Refresh failed:", error)
-            sys.exit(1)
-        finally:
-            if "--manual" in sys.argv and sys.stdin.isatty():
-                input("\nPress Enter to close.")
-    else:
-        sys.exit("Use --manual to refresh your GitHub activity or --preview to test.")
+    main()
