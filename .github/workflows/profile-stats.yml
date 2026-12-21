@@ -52,6 +52,10 @@ jobs:
                   raise DiagnosticError('GitHub request failed or timed out') from None
 
           def add(label, value):
+              # This log is public. Report whether each data source worked, never private counts.
+              if type(value) is int:
+                  value = 'Yes' if value else 'No'
+                  label += ' (nonzero)'
               rows.append((label, str(value)))
 
           def main():
